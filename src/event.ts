@@ -10,6 +10,8 @@ export interface BeaconEvent {
   lang: string;
   ms: number;
   v: number;
+  /** Pageview token, checked by the Worker rather than here. */
+  t: string;
 }
 
 export const MAX_BODY = 1024;
@@ -53,6 +55,7 @@ export function parseEvent(body: string): BeaconEvent | null {
     ms = data.ms as number;
   }
   const v = e === "pageview" && data.v === 1 ? 1 : 0;
+  const t = typeof data.t === "string" ? data.t : "";
 
-  return { e: e as EventName, p: data.p, l, r: r.toLowerCase(), u, lang, ms, v };
+  return { e: e as EventName, p: data.p, l, r: r.toLowerCase(), u, lang, ms, v, t };
 }

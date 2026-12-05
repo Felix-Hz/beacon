@@ -4,7 +4,8 @@
   const script = document.currentScript;
   if (!script || !navigator.sendBeacon) return;
   const endpoint = new URL("/e", script.src).href;
-  const send = (body) => navigator.sendBeacon(endpoint, JSON.stringify(body));
+  const token = "__BEACON_TOKEN__";
+  const send = (body) => navigator.sendBeacon(endpoint, JSON.stringify({ ...body, t: token }));
 
   const referrer = (() => {
     try {

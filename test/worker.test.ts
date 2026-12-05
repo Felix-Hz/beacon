@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { classify } from "../src/agent";
 import { parseEvent } from "../src/event";
 import worker from "../src/index";
+import { issue } from "../src/token";
 
 const CHROME = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0 Safari/537.36";
 const IPHONE =
@@ -11,6 +12,10 @@ const IPHONE =
 let points: AnalyticsEngineDataPoint[];
 let allow: boolean;
 let limitedKeys: string[];
+let tokenKey: string | undefined;
+
+const KEY = "test-key";
+const IP = "203.0.113.7";
 
 const testEnv = (): Env =>
   ({
@@ -18,6 +23,7 @@ const testEnv = (): Env =>
     ALLOWED_ORIGINS: "https://felix-hzv.dev,https://cofr.cash",
     ALLOWED_PATHS: JSON.stringify({ "felix-hzv.dev": ["/", "/blog", "/blog/*"], "cofr.cash": ["/", "/terms", "/privacy"] }),
     EVENTS: { writeDataPoint: (point?: AnalyticsEngineDataPoint) => point && points.push(point) },
+    TOKEN_KEY: tokenKey,
     LIMITER: {
       limit: async ({ key }: { key: string }) => {
         limitedKeys.push(key);
@@ -26,12 +32,19 @@ const testEnv = (): Env =>
     },
   }) as unknown as Env;
 
-type PostInit = { origin?: string; ua?: string; raw?: string; country?: string; headers?: Record<string, string | null> };
+type PostInit = {
+  origin?: string;
+  ua?: string;
+  raw?: string;
+  country?: string;
+  asn?: number;
+  headers?: Record<string, string | null>;
+};
 
 function post(body: unknown, init: PostInit = {}) {
   const headers: Record<string, string> = {
     "Content-Type": "text/plain;charset=UTF-8",
-    "CF-Connecting-IP": "203.0.113.7",
+    "CF-Connecting-IP": IP,
     "Sec-Fetch-Site": "same-site",
     "Sec-Fetch-Mode": "no-cors",
   };
@@ -46,7 +59,7 @@ function post(body: unknown, init: PostInit = {}) {
     method: "POST",
     headers,
     body: init.raw ?? JSON.stringify(body),
-    cf: { country: init.country ?? "NZ" },
+    cf: { country: init.country ?? "NZ", asn: init.asn ?? 9500 },
   } as RequestInit);
   return worker.fetch(request as Request<unknown, IncomingRequestCfProperties>, testEnv());
 }
@@ -55,6 +68,7 @@ beforeEach(() => {
   points = [];
   allow = true;
   limitedKeys = [];
+  tokenKey = undefined;
 });
 
 describe("collect", () => {
@@ -157,6 +171,37 @@ describe("collect", () => {
     expect(points).toHaveLength(0);
   });
 
+  it("drops events from hosting networks without counting them", async () => {
+    expect((await post({ e: "pageview", p: "/" }, { asn: 16509 })).status).toBe(204);
+    expect(points).toHaveLength(0);
+    expect(limitedKeys).toHaveLength(0);
+  });
+
+  it("counts events carrying a token issued to the same IP", async () => {
+    tokenKey = KEY;
+    const t = await issue(KEY, IP);
+    expect((await post({ e: "pageview", p: "/", t })).status).toBe(204);
+    expect(points).toHaveLength(1);
+  });
+
+  it("drops events with a missing, forged or other-IP token", async () => {
+    tokenKey = KEY;
+    await post({ e: "pageview", p: "/" });
+    await post({ e: "pageview", p: "/", t: "A".repeat(22) });
+    await post({ e: "pageview", p: "/", t: await issue(KEY, "198.51.100.9") });
+    await post({ e: "pageview", p: "/", t: await issue("other-key", IP) });
+    expect(points).toHaveLength(0);
+  });
+
+  it("accepts a token from the previous window but not an older one", async () => {
+    tokenKey = KEY;
+    const sixHours = 6 * 3_600_000;
+    await post({ e: "pageview", p: "/", t: await issue(KEY, IP, Date.now() - sixHours) });
+    expect(points).toHaveLength(1);
+    await post({ e: "pageview", p: "/", t: await issue(KEY, IP, Date.now() - 2 * sixHours) });
+    expect(points).toHaveLength(1);
+  });
+
   it("answers the CORS preflight for allowed origins", async () => {
     const request = new Request("https://e.felix-hzv.dev/e", { method: "OPTIONS", headers: { Origin: "https://cofr.cash" } });
     const response = await worker.fetch(request as Request<unknown, IncomingRequestCfProperties>, testEnv());
@@ -176,6 +221,16 @@ describe("routes", () => {
     const text = await response.text();
     expect(text).toContain("sendBeacon");
     expect(text).not.toMatch(/cookie|localStorage|sessionStorage/);
+  });
+
+  it("embeds a token for the requesting IP when a key is set", async () => {
+    tokenKey = KEY;
+    const request = new Request("https://e.felix-hzv.dev/b.js", { headers: { "CF-Connecting-IP": IP } });
+    const response = await worker.fetch(request as Request<unknown, IncomingRequestCfProperties>, testEnv());
+    expect(response.headers.get("Cache-Control")).toContain("private");
+    const text = await response.text();
+    expect(text).toContain(`const token = "${await issue(KEY, IP)}"`);
+    expect(text).not.toContain("__BEACON_TOKEN__");
   });
 
   it("returns 404 elsewhere", async () => {
@@ -198,6 +253,7 @@ describe("parseEvent", () => {
       lang: "",
       ms: 0,
       v: 0,
+      t: "",
     });
   });
 });
