@@ -54,11 +54,12 @@ Every event also carries the site, country, device type, browser and operating s
 ## Privacy and safeguards
 
 - **Nothing identifies a visitor.** No cookies, no storage, no IDs, so visits can't be linked to each other or to a person.
-- **The IP address is never stored.** It's used only to rate-limit, then dropped.
+- **The IP address is never stored.** It's used only to rate-limit and to check the token, then dropped.
 - **Only known pages are stored.** Paths outside a site's `ALLOWED_PATHS` are recorded as `(other)`, so query strings, tokens or typos never reach the dataset.
 - **Only real browser beacons are accepted.** An event must come from an allowed origin, as a `navigator.sendBeacon` request with matching `Sec-Fetch` headers, under 1 KB, with every field in its expected format.
 - **Rate limited.** 60 events a minute per IP; more get `429`.
-- **Bots are dropped.** They get `204` so they don't retry, and aren't counted.
+- **Bots and hosting networks are dropped.** Known bot agents and events from cloud and hosting providers (AWS, Google Cloud, Azure, DigitalOcean, Hetzner and similar, listed in `src/network.ts`) get `204` so they don't retry, and aren't counted. Visitors on a VPN hosted there are dropped too.
+- **Events need a token from the script.** `/b.js` is served with a token tied to the visitor's IP and a six-hour window, and events without a valid one are dropped silently. Forging events then takes loading the script from the same IP first. The token is never stored.
 - **Kept for three months**, the Analytics Engine retention period.
 
 ## Querying
@@ -104,7 +105,9 @@ The icon is drawn on a 16-pixel grid in `scripts/make-icon.mjs`; run `node scrip
 
 ## Deployment
 
-Every push to `main` runs the tests and deploys the Worker through `.github/workflows/deploy.yml`. It uses the `CLOUDFLARE_API_TOKEN` secret (Workers Scripts edit on this account only) and the `CLOUDFLARE_ACCOUNT_ID` variable. Custom domains are attached once through the API, so the deploy token needs no zone permissions.
+Every push to `main` runs the tests and deploys the Worker through `.github/workflows/deploy.yml`. It uses the `CLOUDFLARE_API_TOKEN` secret (Workers Scripts edit on this account only) and the `CLOUDFLARE_ACCOUNT_ID` variable.
+
+Pageview tokens are signed with the `TOKEN_KEY` Worker secret, set once with `openssl rand -base64 32 | npx wrangler secret put TOKEN_KEY`. Until it's set, events are accepted without a token. Rotating it drops events from scripts loaded in the last hour. Custom domains are attached once through the API, so the deploy token needs no zone permissions.
 
 ## Architecture
 
@@ -114,6 +117,8 @@ src/index.ts       routing, origin and header checks, rate limit, write to Analy
 src/event.ts       event validation: every field checked against its format and range
 src/routes.ts      ALLOWED_PATHS matching; anything else becomes (other)
 src/agent.ts       bot detection and coarse device, browser and OS classification
+src/network.ts     hosting networks, by ASN
+src/token.ts       pageview tokens: HMAC of IP and six-hour window
 grafana/           dashboard definition and setup script
 ```
 

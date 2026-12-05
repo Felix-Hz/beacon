@@ -1,11 +1,15 @@
 import client from "../client/beacon.js" with { type: "text" };
 import { classify } from "./agent";
 import { MAX_BODY, parseEvent } from "./event";
+import { fromHosting } from "./network";
 import { normalisePath } from "./routes";
+import { issue, verify } from "./token";
+
+const TOKEN_PLACEHOLDER = "__BEACON_TOKEN__";
 
 const SCRIPT_HEADERS = {
   "Content-Type": "text/javascript; charset=utf-8",
-  "Cache-Control": "public, max-age=3600",
+  "Cache-Control": "private, max-age=3600",
   "X-Content-Type-Options": "nosniff",
 };
 
@@ -47,8 +51,8 @@ async function collect(request: Request, env: Env): Promise<Response> {
   if (declared > MAX_BODY) return empty(413, headers);
 
   const agent = classify(request.headers.get("User-Agent"));
-  // Bots get a 204 so they don't retry, but are not counted.
-  if (agent.bot) return empty(204, headers);
+  // Bots and hosting networks get a 204 so they don't retry, but are not counted.
+  if (agent.bot || fromHosting(request.cf?.asn)) return empty(204, headers);
 
   const ip = request.headers.get("CF-Connecting-IP") ?? "";
   const { success } = await env.LIMITER.limit({ key: ip });
@@ -58,6 +62,7 @@ async function collect(request: Request, env: Env): Promise<Response> {
   if (body.length > MAX_BODY) return empty(413, headers);
   const event = parseEvent(body);
   if (!event) return empty(400, headers);
+  if (env.TOKEN_KEY && !(await verify(env.TOKEN_KEY, ip, event.t))) return empty(204, headers);
 
   const site = new URL(origin).hostname;
   const country = typeof request.cf?.country === "string" ? request.cf.country : "";
@@ -80,11 +85,17 @@ async function collect(request: Request, env: Env): Promise<Response> {
   return empty(204, headers);
 }
 
+async function script(request: Request, env: Env): Promise<Response> {
+  const ip = request.headers.get("CF-Connecting-IP") ?? "";
+  const token = env.TOKEN_KEY ? await issue(env.TOKEN_KEY, ip) : "";
+  return new Response(client.replace(TOKEN_PLACEHOLDER, token), { headers: SCRIPT_HEADERS });
+}
+
 export default {
   async fetch(request, env): Promise<Response> {
     const { pathname } = new URL(request.url);
     if (pathname === "/e") return collect(request, env);
-    if (pathname === "/b.js" && request.method === "GET") return new Response(client, { headers: SCRIPT_HEADERS });
+    if (pathname === "/b.js" && request.method === "GET") return script(request, env);
     return empty(404);
   },
 } satisfies ExportedHandler<Env>;
